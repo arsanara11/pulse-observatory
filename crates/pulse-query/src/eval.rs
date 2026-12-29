@@ -131,12 +131,12 @@ fn eval_filter(filter: &CompiledFilter, ev: &impl EventView) -> bool {
 }
 
 fn eval_predicate(pred: &CompiledPredicate, ev: &impl EventView) -> bool {
-    let (ev_str, ev_num): (Option<String>, Option<f64>) =
+    let (ev_str, ev_num): (Option<std::borrow::Cow<'_, str>>, Option<f64>) =
         if let Some(attr_key) = pred.field.strip_prefix("attr.") {
-            (ev.attr_str(attr_key), ev.attr_num(attr_key))
+            (ev.attr_str(attr_key).map(std::borrow::Cow::Owned), ev.attr_num(attr_key))
         } else {
             (
-                ev.field_str(&pred.field).map(|s| s.to_string()),
+                ev.field_str(&pred.field).map(std::borrow::Cow::Borrowed),
                 ev.field_num(&pred.field),
             )
         };
@@ -147,7 +147,7 @@ fn eval_predicate(pred: &CompiledPredicate, ev: &impl EventView) -> bool {
                 return false;
             };
             if let Some(s) = ev_str {
-                re.is_match(&s)
+                re.is_match(s.as_ref())
             } else if let Some(n) = ev_num {
                 re.is_match(&n.to_string())
             } else {
@@ -184,9 +184,9 @@ fn eval_predicate(pred: &CompiledPredicate, ev: &impl EventView) -> bool {
             };
             let needle = pred.value_lower.as_deref().unwrap_or("");
             if pred.field == "message" {
-                contains_ascii_case_insensitive(&s, needle)
+                contains_ascii_case_insensitive(s.as_ref(), needle)
             } else {
-                s.eq_ignore_ascii_case(needle)
+                s.as_ref().eq_ignore_ascii_case(needle)
             }
         }
         CompareOp::Eq => {
@@ -197,7 +197,7 @@ fn eval_predicate(pred: &CompiledPredicate, ev: &impl EventView) -> bool {
                 return false;
             };
             let needle = pred.value_lower.as_deref().unwrap_or("");
-            s.eq_ignore_ascii_case(needle)
+            s.as_ref().eq_ignore_ascii_case(needle)
         }
         CompareOp::Neq => {
             if let (Some(actual_num), Value::Num(target)) = (ev_num, &pred.value) {
@@ -207,7 +207,7 @@ fn eval_predicate(pred: &CompiledPredicate, ev: &impl EventView) -> bool {
                 return true;
             };
             let needle = pred.value_lower.as_deref().unwrap_or("");
-            !s.eq_ignore_ascii_case(needle)
+            !s.as_ref().eq_ignore_ascii_case(needle)
         }
     }
 }
