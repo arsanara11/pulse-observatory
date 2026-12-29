@@ -1,0 +1,22 @@
+[package]
+name = "pulse-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pulse-query = { path = "../pulse-query" }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "limit", "trace"] }
+serde.workspace = true
+serde_json.workspace = true
+rand = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+http-body-util = "0.1"

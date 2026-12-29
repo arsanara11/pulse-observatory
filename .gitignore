@@ -1,0 +1,16 @@
+# Rust
+/target
+Cargo.lock
+
+# Frontend
+web/node_modules
+web/dist
+web/src/wasm
+
+# Tooling & OS
+.superpowers/
+.env
+.env.local
+*.log
+.DS_Store
+Thumbs.db

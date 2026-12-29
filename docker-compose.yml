@@ -1,0 +1,17 @@
+services:
+  pulse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: pulse
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - PULSE_MAX_EVENTS=250000
+      - PULSE_SEED_EVENTS=15000
+      - PULSE_STATIC_DIR=/app/web/dist
+      - PULSE_INGEST_RPM=120
+      - PULSE_CHAOS_TTL_SECS=60
+    restart: unless-stopped
