@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn test_state(ingest_rpm: u32) -> (AppState, CancellationToken) {
+fn test_state_with_proxy(ingest_rpm: u32, trust_proxy: bool) -> (AppState, CancellationToken) {
     let mut store = TelemetryStore::new(50_000);
     let now = current_unix_ms();
     store.append_batch(generate_seed_events(300, now));
@@ -28,8 +28,14 @@ fn test_state(ingest_rpm: u32) -> (AppState, CancellationToken) {
         chaos,
         Arc::new(IpRateLimiter::new(ingest_rpm)),
         Arc::new(IpRateLimiter::new(30)),
+        shutdown.clone(),
+        trust_proxy,
     );
     (state, shutdown)
+}
+
+fn test_state(ingest_rpm: u32) -> (AppState, CancellationToken) {
+    test_state_with_proxy(ingest_rpm, false)
 }
 
 #[tokio::test]
@@ -139,7 +145,7 @@ async fn test_health_schema_query_and_trace_endpoints() {
 
 #[tokio::test]
 async fn test_ingest_validation_limits_and_queryability() {
-    let (state, shutdown) = test_state(2); // 2 RPM limit to test 429 cleanly
+    let (state, shutdown) = test_state_with_proxy(2, true); // 2 RPM limit with trusted proxy XFF
     let app = build_router(state, None);
 
     // Empty array -> 400 (from IP 10.1.1.1)
@@ -348,4 +354,74 @@ async fn test_ws_rejects_invalid_and_overlong_query_and_streams_batches() {
     assert_eq!(frame["dropped_in_frame"].as_u64().unwrap(), 50);
 
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_xff_ignored_when_trust_proxy_disabled_and_ws_closes_on_shutdown() {
+    let (state, shutdown) = test_state(1); // 1 RPM; trust_proxy=false by default
+    let app = build_router(state.clone(), None);
+
+    let payload = serde_json::json!([{
+        "service": "spoof-test",
+        "level": "INFO",
+        "message": "ping"
+    }]);
+
+    // Two requests with different forged X-Forwarded-For headers must share the same fallback IP bucket when trust_proxy=false
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "1.1.1.1")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "2.2.2.2")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "forged X-Forwarded-For must not bypass rate limit when trust_proxy=false"
+    );
+
+    // WS handler must close promptly when shutdown CancellationToken fires
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
+            .await
+            .unwrap();
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/stream?q="))
+        .await
+        .unwrap();
+    shutdown.cancel();
+
+    // Expect server task to exit cleanly within 2 seconds (no WS hang)
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server must not hang on shutdown with active WS client")
+        .unwrap();
+    let _ = ws.close(None).await;
 }

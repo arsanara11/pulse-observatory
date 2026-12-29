@@ -46,6 +46,8 @@ const INITIAL_STATS: StreamStats = {
 
 export function App() {
   const queryInputRef = useRef<HTMLInputElement | null>(null);
+  const querySeqRef = useRef(0);
+  const clockOffsetRef = useRef(0);
 
   const [wasmReady, setWasmReady] = useState(false);
   const [schema, setSchema] = useState<SchemaResponse>(EMPTY_SCHEMA);
@@ -97,14 +99,17 @@ export function App() {
       .then(setSchema)
       .catch(() => {});
     fetchHealth()
-      .then((h) =>
+      .then((h) => {
+        if (typeof h.server_time_ms === "number" && h.server_time_ms > 0) {
+          clockOffsetRef.current = h.server_time_ms - Date.now();
+        }
         setStats({
           stored_events: h.stored_events,
           max_events: h.max_events,
           ingest_rate_eps: h.ingest_rate_eps,
           chaos: h.chaos,
-        })
-      )
+        });
+      })
       .catch(() => {});
   }, []);
 
@@ -127,9 +132,11 @@ export function App() {
       const effectiveRange =
         opts?.customRange !== undefined ? opts.customRange : zoomRange;
       const effectiveWin = opts?.winMs ?? windowMs;
-      const now = Date.now();
-      const from = effectiveRange ? effectiveRange.from : now - effectiveWin;
-      const to = effectiveRange ? effectiveRange.to : now + 2_000;
+      const serverNow = Date.now() + clockOffsetRef.current;
+      const from = effectiveRange ? effectiveRange.from : serverNow - effectiveWin;
+      const to = effectiveRange ? effectiveRange.to : serverNow + 2_000;
+
+      const reqSeq = ++querySeqRef.current;
 
       if (!opts?.backgroundRefresh) {
         setLoadingQuery(true);
@@ -146,6 +153,13 @@ export function App() {
           buckets: 60,
         });
 
+        // Discard stale out-of-order responses
+        if (reqSeq !== querySeqRef.current) return;
+
+        if (typeof res.server_time_ms === "number" && res.server_time_ms > 0) {
+          clockOffsetRef.current = res.server_time_ms - Date.now();
+        }
+
         setRangeBounds({ from, to });
         setHistogram(res.histogram);
         setAggregation(res.aggregation);
@@ -159,11 +173,12 @@ export function App() {
           setSelectedIndex(-1);
         }
       } catch (err) {
+        if (reqSeq !== querySeqRef.current) return;
         if (!opts?.backgroundRefresh) {
           setQueryError(err instanceof Error ? err.message : "Query failed");
         }
       } finally {
-        if (!opts?.backgroundRefresh) {
+        if (!opts?.backgroundRefresh && reqSeq === querySeqRef.current) {
           setLoadingQuery(false);
         }
       }

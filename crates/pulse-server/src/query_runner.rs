@@ -9,7 +9,7 @@ use crate::model::{
     HistogramBucket, Level, QueryRequest, QueryResponse, TelemetryEvent, TraceResponse,
     TraceSpanNode,
 };
-use crate::store::TelemetryStore;
+use crate::store::{current_unix_ms, TelemetryStore, MAX_TRACE_SPANS};
 
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
@@ -73,7 +73,7 @@ pub fn execute_query(
 
     let from_ms = req.from_ms.min(req.to_ms);
     let to_ms = req.to_ms.max(req.from_ms);
-    let window_span_ms = (to_ms - from_ms).max(1);
+    let window_span_ms: i128 = ((to_ms as i128) - (from_ms as i128)).max(1);
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let num_buckets = req
         .buckets
@@ -86,10 +86,10 @@ pub fn execute_query(
     let mut total_matched: u64 = 0;
     let mut scanned_events: u64 = 0;
 
-    for ev_ref in store.iter_window_rev(from_ms, to_ms) {
+    store.visit_window_rev(from_ms, to_ms, |ev_ref| {
         scanned_events += 1;
         if !compiled.matches(&ev_ref) {
-            continue;
+            return;
         }
 
         total_matched += 1;
@@ -98,8 +98,8 @@ pub fn execute_query(
             agg.push(&ev_ref);
         }
 
-        let rel = (ev_ref.timestamp_ms() - from_ms).max(0) as f64;
-        let idx = ((rel / window_span_ms as f64) * num_buckets as f64) as usize;
+        let rel: i128 = ((ev_ref.timestamp_ms() as i128) - (from_ms as i128)).max(0);
+        let idx = ((rel as f64 / window_span_ms as f64) * num_buckets as f64) as usize;
         let b = &mut buckets[idx.min(num_buckets - 1)];
         b.count += 1;
         if ev_ref.is_error() {
@@ -113,7 +113,7 @@ pub fn execute_query(
         if passes_cursor && page.len() < limit + 1 {
             page.push(ev_ref.to_telemetry_event());
         }
-    }
+    });
 
     let next_cursor_seq_id = if page.len() > limit {
         page.truncate(limit);
@@ -127,7 +127,9 @@ pub fn execute_query(
         .into_iter()
         .enumerate()
         .map(|(i, mut acc)| {
-            let bucket_start_ms = from_ms + (i as f64 * bucket_width_ms).round() as i64;
+            let offset_i128 = (i as f64 * bucket_width_ms).round() as i128;
+            let bucket_start_ms = ((from_ms as i128).saturating_add(offset_i128))
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             let p50 = nearest_rank_percentile(&mut acc.durations, 50.0);
             let p95 = nearest_rank_percentile(&mut acc.durations, 95.0);
             let p99 = nearest_rank_percentile(&mut acc.durations, 99.0);
@@ -151,6 +153,7 @@ pub fn execute_query(
         total_matched,
         scanned_events,
         execution_time_us,
+        server_time_ms: current_unix_ms(),
         histogram,
         aggregation,
     })
@@ -166,6 +169,10 @@ pub fn assemble_trace(trace_id: &str, mut spans: Vec<TelemetryEvent>) -> TraceRe
             error_count: 0,
             spans: Vec::new(),
         };
+    }
+
+    if spans.len() > MAX_TRACE_SPANS {
+        spans.truncate(MAX_TRACE_SPANS);
     }
 
     spans.sort_by(|a, b| {
@@ -198,44 +205,41 @@ pub fn assemble_trace(trace_id: &str, mut spans: Vec<TelemetryEvent>) -> TraceRe
         }
     }
 
+    // Iterative DFS stack avoids stack overflow on arbitrarily deep span chains.
     let mut ordered: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     let mut visited = vec![false; spans.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
 
-    fn dfs(
-        idx: usize,
-        depth: usize,
-        spans: &[TelemetryEvent],
-        children_map: &HashMap<String, Vec<usize>>,
-        visited: &mut [bool],
-        ordered: &mut Vec<(usize, usize)>,
-    ) {
-        if visited[idx] {
-            return;
-        }
-        visited[idx] = true;
-        ordered.push((idx, depth));
-        if let Some(children) = children_map.get(&spans[idx].span_id) {
-            for &child_idx in children {
-                dfs(child_idx, depth + 1, spans, children_map, visited, ordered);
+    let run_iterative_dfs = |start_idx: usize,
+                             visited: &mut [bool],
+                             ordered: &mut Vec<(usize, usize)>,
+                             stack: &mut Vec<(usize, usize)>| {
+        stack.push((start_idx, 0));
+        while let Some((idx, depth)) = stack.pop() {
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            ordered.push((idx, depth));
+            if let Some(children) = children_map.get(&spans[idx].span_id) {
+                for &child_idx in children.iter().rev() {
+                    if !visited[child_idx] {
+                        stack.push((child_idx, depth + 1));
+                    }
+                }
             }
         }
-    }
+    };
 
     for root_idx in roots {
-        dfs(
-            root_idx,
-            0,
-            &spans,
-            &children_map,
-            &mut visited,
-            &mut ordered,
-        );
+        if !visited[root_idx] {
+            run_iterative_dfs(root_idx, &mut visited, &mut ordered, &mut stack);
+        }
     }
 
-    // Defensive fallback for cyclic external spans so none are dropped.
     for idx in 0..spans.len() {
         if !visited[idx] {
-            dfs(idx, 0, &spans, &children_map, &mut visited, &mut ordered);
+            run_iterative_dfs(idx, &mut visited, &mut ordered, &mut stack);
         }
     }
 
@@ -243,7 +247,7 @@ pub fn assemble_trace(trace_id: &str, mut spans: Vec<TelemetryEvent>) -> TraceRe
         .into_iter()
         .map(|(idx, depth)| {
             let span = &spans[idx];
-            let offset_ms = (span.timestamp_ms - root_start_ms).max(0) as f64;
+            let offset_ms = (span.timestamp_ms.saturating_sub(root_start_ms)).max(0) as f64;
             let self_time_ms = compute_self_time_ms(idx, &spans, &children_map);
             TraceSpanNode {
                 event: span.clone(),

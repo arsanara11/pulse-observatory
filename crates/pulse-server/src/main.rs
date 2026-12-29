@@ -31,6 +31,7 @@ async fn main() {
     let seed_events: usize = env_parse("PULSE_SEED_EVENTS", 15_000);
     let ingest_rpm: u32 = env_parse("PULSE_INGEST_RPM", 120);
     let chaos_ttl_secs: u64 = env_parse("PULSE_CHAOS_TTL_SECS", 60);
+    let trust_proxy: bool = env_parse("PULSE_TRUST_PROXY", false);
     let static_dir = PathBuf::from(
         std::env::var("PULSE_STATIC_DIR").unwrap_or_else(|_| "./web/dist".to_string()),
     );
@@ -42,6 +43,7 @@ async fn main() {
         seed_events,
         ingest_rpm,
         chaos_ttl_secs,
+        trust_proxy,
         static_dir = %static_dir.display(),
         "Starting Pulse Observatory"
     );
@@ -65,6 +67,8 @@ async fn main() {
         chaos,
         Arc::new(IpRateLimiter::new(ingest_rpm)),
         Arc::new(IpRateLimiter::new(30)),
+        shutdown.clone(),
+        trust_proxy,
     );
 
     let router = build_router(state, Some(static_dir));

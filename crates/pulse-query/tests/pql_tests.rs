@@ -222,3 +222,25 @@ fn test_query_max_length_1024() {
     assert!(!parsed.diagnostics.is_empty());
     assert!(parsed.diagnostics[0].message.contains("1024"));
 }
+
+#[test]
+fn test_aggregator_caps_high_cardinality_groups() {
+    let parsed = parse_query("| count(), p95(duration_ms) by message");
+    let query = parsed.query.unwrap();
+    let mut agg = Aggregator::new(query.pipeline.as_ref().unwrap());
+    for i in 0..1500 {
+        let mut ev = MockEvent::new("checkout", "INFO", "us-east", (i % 100) as f64, Some(200));
+        ev.message = format!("unique_group_{i}");
+        agg.push(&ev);
+    }
+    let table = agg.finish();
+    assert!(
+        table.rows.len() <= 1001,
+        "expected <= 1001 groups (1000 + (other)), got {}",
+        table.rows.len()
+    );
+    assert!(
+        table.rows.iter().any(|r| r[0] == serde_json::json!("(other)")),
+        "expected overflow rolled into (other)"
+    );
+}

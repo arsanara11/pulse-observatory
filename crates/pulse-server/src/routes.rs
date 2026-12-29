@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -11,7 +12,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use pulse_query::{parse_query, CompiledQuery, Diagnostic, EventView};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -22,12 +24,14 @@ use crate::model::{
 };
 use crate::query_runner::{assemble_trace, execute_query, QueryExecError};
 use crate::simulator::ChaosController;
-use crate::store::TelemetryStore;
+use crate::store::{current_unix_ms, TelemetryStore};
 
 const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
 const MAX_INGEST_EVENTS: usize = 500;
 const WS_FLUSH_INTERVAL_MS: u64 = 200;
 const WS_MAX_EVENTS_PER_FRAME: usize = 100;
+const WS_SEND_TIMEOUT_SECS: u64 = 5;
+const WS_MAX_CONNECTIONS: usize = 128;
 
 impl EventView for TelemetryEvent {
     fn field_str(&self, name: &str) -> Option<&str> {
@@ -73,6 +77,9 @@ pub struct AppState {
     pub chaos: Arc<ChaosController>,
     pub ingest_limiter: Arc<IpRateLimiter>,
     pub chaos_limiter: Arc<IpRateLimiter>,
+    pub shutdown: CancellationToken,
+    pub trust_proxy: bool,
+    pub ws_semaphore: Arc<Semaphore>,
     pub started_at: Instant,
 }
 
@@ -83,6 +90,8 @@ impl AppState {
         chaos: Arc<ChaosController>,
         ingest_limiter: Arc<IpRateLimiter>,
         chaos_limiter: Arc<IpRateLimiter>,
+        shutdown: CancellationToken,
+        trust_proxy: bool,
     ) -> Self {
         Self {
             store,
@@ -90,6 +99,9 @@ impl AppState {
             chaos,
             ingest_limiter,
             chaos_limiter,
+            shutdown,
+            trust_proxy,
+            ws_semaphore: Arc::new(Semaphore::new(WS_MAX_CONNECTIONS)),
             started_at: Instant::now(),
         }
     }
@@ -129,6 +141,7 @@ async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".into(),
         uptime_secs: state.started_at.elapsed().as_secs(),
+        server_time_ms: current_unix_ms(),
         stored_events,
         max_events,
         ingest_rate_eps: state.ingest.ingest_rate_eps(),
@@ -202,7 +215,7 @@ async fn post_ingest(
     extensions: Extensions,
     Json(events): Json<Vec<IngestEvent>>,
 ) -> Response {
-    let ip = extract_client_ip(&headers, &extensions);
+    let ip = extract_client_ip(&headers, &extensions, state.trust_proxy);
     if !state.ingest_limiter.check(ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -265,7 +278,7 @@ async fn post_chaos(
     extensions: Extensions,
     Json(req): Json<ChaosRequest>,
 ) -> Response {
-    let ip = extract_client_ip(&headers, &extensions);
+    let ip = extract_client_ip(&headers, &extensions, state.trust_proxy);
     if !state.chaos_limiter.check(ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -303,6 +316,17 @@ async fn get_stream(
     Query(params): Query<StreamParams>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let Ok(permit) = state.ws_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "Maximum concurrent WebSocket stream connections reached".into(),
+                diagnostics: Vec::new(),
+            }),
+        )
+            .into_response();
+    };
+
     let parsed = parse_query(&params.q);
     if !parsed.diagnostics.is_empty() {
         return (
@@ -347,34 +371,42 @@ async fn get_stream(
         }
     };
 
-    ws.on_upgrade(move |socket| handle_ws_stream(socket, state, compiled))
+    ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        handle_ws_stream(socket, state, compiled).await;
+    })
 }
 
 async fn handle_ws_stream(mut socket: WebSocket, state: AppState, compiled: CompiledQuery) {
     let mut rx = state.ingest.subscribe();
     let mut flush_tick = tokio::time::interval(Duration::from_millis(WS_FLUSH_INTERVAL_MS));
-    let mut pending: Vec<TelemetryEvent> = Vec::with_capacity(WS_MAX_EVENTS_PER_FRAME);
+    let mut pending: VecDeque<TelemetryEvent> = VecDeque::with_capacity(WS_MAX_EVENTS_PER_FRAME);
     let mut dropped_in_frame: usize = 0;
     let mut latest_stats: Option<StreamStats> = None;
 
     loop {
         tokio::select! {
+            _ = state.shutdown.cancelled() => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+                break;
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(commit) => {
                         latest_stats = Some(commit.stats);
                         for ev in commit.events.iter() {
                             if compiled.matches(ev) {
-                                if pending.len() < WS_MAX_EVENTS_PER_FRAME {
-                                    pending.push(ev.clone());
-                                } else {
+                                // Retain newest WS_MAX_EVENTS_PER_FRAME events, dropping oldest first
+                                if pending.len() >= WS_MAX_EVENTS_PER_FRAME {
+                                    pending.pop_front();
                                     dropped_in_frame += 1;
                                 }
+                                pending.push_back(ev.clone());
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        dropped_in_frame += skipped as usize;
+                    Err(broadcast::error::RecvError::Lagged(skipped_batches)) => {
+                        dropped_in_frame = dropped_in_frame.saturating_add(skipped_batches as usize);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -385,7 +417,7 @@ async fn handle_ws_stream(mut socket: WebSocket, state: AppState, compiled: Comp
                     None if !pending.is_empty() || dropped_in_frame > 0 => current_stats(&state),
                     None => continue,
                 };
-                let events = std::mem::take(&mut pending);
+                let events: Vec<TelemetryEvent> = pending.drain(..).collect();
                 let dropped = std::mem::take(&mut dropped_in_frame);
                 let frame = WsBatchFrame {
                     frame_type: "batch",
@@ -394,7 +426,12 @@ async fn handle_ws_stream(mut socket: WebSocket, state: AppState, compiled: Comp
                     stats,
                 };
                 if let Ok(json) = serde_json::to_string(&frame) {
-                    if socket.send(Message::Text(json.into())).await.is_err() {
+                    let send_res = tokio::time::timeout(
+                        Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                        socket.send(Message::Text(json.into())),
+                    )
+                    .await;
+                    if !matches!(send_res, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -403,7 +440,12 @@ async fn handle_ws_stream(mut socket: WebSocket, state: AppState, compiled: Comp
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        let pong_res = tokio::time::timeout(
+                            Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                            socket.send(Message::Pong(payload)),
+                        )
+                        .await;
+                        if !matches!(pong_res, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -428,11 +470,14 @@ fn current_stats(state: &AppState) -> StreamStats {
     }
 }
 
-fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                return ip;
+fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions, trust_proxy: bool) -> IpAddr {
+    if trust_proxy {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            // Take the rightmost proxy-appended entry rather than client-spoofable leftmost entry
+            if let Some(last) = xff.rsplit(',').find(|s| !s.trim().is_empty()) {
+                if let Ok(ip) = last.trim().parse::<IpAddr>() {
+                    return ip;
+                }
             }
         }
     }

@@ -84,6 +84,13 @@ export function QueryBar({
   const [cursorPos, setCursorPos] = useState(0);
   const [selectedSug, setSelectedSug] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+
+  const syncMirrorScroll = (el: HTMLInputElement | null) => {
+    if (el && mirrorRef.current) {
+      mirrorRef.current.scrollLeft = el.scrollLeft;
+    }
+  };
 
   const suggestions: Suggestion[] = useMemo(() => {
     if (!focused || !wasmReady) return [];
@@ -140,6 +147,7 @@ export function QueryBar({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
+      if (hasError) return;
       setFocused(false);
       onSubmitQuery(draftQuery);
       return;
@@ -164,6 +172,7 @@ export function QueryBar({
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setFocused(false);
         return;
       }
@@ -171,6 +180,7 @@ export function QueryBar({
 
     if (e.key === "Enter") {
       e.preventDefault();
+      if (hasError) return;
       setFocused(false);
       onSubmitQuery(draftQuery);
     }
@@ -214,8 +224,9 @@ export function QueryBar({
             <div className="relative flex-1 overflow-hidden">
               {/* Highlighted mirror layer */}
               <div
+                ref={mirrorRef}
                 aria-hidden="true"
-                className="pointer-events-none whitespace-pre px-2.5 py-1.5 leading-5"
+                className="pointer-events-none overflow-hidden whitespace-pre px-2.5 py-1.5 leading-5"
               >
                 {draftQuery ? (
                   highlightedNodes
@@ -236,20 +247,25 @@ export function QueryBar({
                 onFocus={(e) => {
                   setFocused(true);
                   setCursorPos(e.currentTarget.selectionStart ?? draftQuery.length);
+                  syncMirrorScroll(e.currentTarget);
                 }}
                 onBlur={() => {
                   window.setTimeout(() => setFocused(false), 150);
                 }}
+                onScroll={(e) => syncMirrorScroll(e.currentTarget)}
                 onChange={(e) => {
                   onDraftChange(e.target.value);
-                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  setCursorPos(e.currentTarget.selectionStart ?? e.target.value.length);
                   setSelectedSug(0);
+                  syncMirrorScroll(e.currentTarget);
                 }}
                 onClick={(e) => {
                   setCursorPos(e.currentTarget.selectionStart ?? draftQuery.length);
+                  syncMirrorScroll(e.currentTarget);
                 }}
                 onKeyUp={(e) => {
                   setCursorPos(e.currentTarget.selectionStart ?? draftQuery.length);
+                  syncMirrorScroll(e.currentTarget);
                 }}
                 onKeyDown={handleKeyDown}
                 className="absolute inset-0 w-full bg-transparent px-2.5 py-1.5 leading-5 text-transparent caret-sky-400 outline-none"

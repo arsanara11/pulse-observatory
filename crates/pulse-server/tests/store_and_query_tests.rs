@@ -247,3 +247,86 @@ fn test_250k_store_query_benchmark() {
         res.scanned_events, res.total_matched, res.execution_time_us
     );
 }
+
+#[test]
+fn test_string_interner_releases_evicted_strings() {
+    let mut store = TelemetryStore::new(50);
+    for i in 0..300 {
+        store.append_batch(vec![make_ingest(
+            1000 + i as i64,
+            &format!("tr_{i}"),
+            &format!("sp_{i}"),
+            None,
+            &format!("svc_{i}"),
+            "us-east",
+            Level::Info,
+            10.0,
+            Some(200),
+        )]);
+    }
+    assert_eq!(store.len(), 50);
+    assert!(
+        store.interner_active_len() <= 160,
+        "interner leaked evicted strings: active_len={}",
+        store.interner_active_len()
+    );
+}
+
+#[test]
+fn test_deep_span_chain_does_not_stack_overflow() {
+    let mut store = TelemetryStore::new(20_000);
+    let mut batch = Vec::with_capacity(6_000);
+    for i in 0..6_000 {
+        let parent = if i == 0 {
+            None
+        } else {
+            Some(format!("s_{}", i - 1))
+        };
+        batch.push(make_ingest(
+            10_000 + i as i64,
+            "deep_trace",
+            &format!("s_{i}"),
+            parent.as_deref(),
+            "checkout",
+            "us-east",
+            Level::Info,
+            1.0,
+            Some(200),
+        ));
+    }
+    store.append_batch(batch);
+    let spans = store.get_trace_events("deep_trace");
+    assert!(spans.len() <= 2_000, "trace lookup should be capped at 2000 spans");
+    let trace = assemble_trace("deep_trace", spans);
+    assert_eq!(trace.span_count, 2_000);
+}
+
+#[test]
+fn test_extreme_i64_window_timestamps_do_not_overflow() {
+    let mut store = TelemetryStore::new(100);
+    store.append_batch(vec![make_ingest(
+        5_000,
+        "t1",
+        "s1",
+        None,
+        "checkout",
+        "us-east",
+        Level::Info,
+        12.0,
+        Some(200),
+    )]);
+    let res = execute_query(
+        &store,
+        &QueryRequest {
+            query: "".into(),
+            from_ms: -100,
+            to_ms: i64::MAX,
+            limit: Some(10),
+            cursor_seq_id: None,
+            buckets: Some(10),
+        },
+    )
+    .expect("extreme timestamps must not panic or overflow");
+    assert_eq!(res.total_matched, 1);
+    assert_eq!(res.histogram.len(), 10);
+}

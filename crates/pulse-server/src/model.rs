@@ -131,6 +131,7 @@ pub struct QueryResponse {
     pub total_matched: u64,
     pub scanned_events: u64,
     pub execution_time_us: u64,
+    pub server_time_ms: i64,
     pub histogram: Vec<HistogramBucket>,
     pub aggregation: Option<AggregationTable>,
 }
@@ -183,6 +184,7 @@ pub struct ChaosState {
 pub struct HealthResponse {
     pub status: String,
     pub uptime_secs: u64,
+    pub server_time_ms: i64,
     pub stored_events: usize,
     pub max_events: usize,
     pub ingest_rate_eps: f64,

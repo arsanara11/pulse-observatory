@@ -7,29 +7,78 @@ use rand::Rng;
 use crate::model::{AttrValue, IngestEvent, Level, SchemaResponse, TelemetryEvent};
 
 const MAX_TRACKED_SCHEMA_ITEMS: usize = 200;
+const BLOCK_SIZE: usize = 1024;
+pub const MAX_TRACE_SPANS: usize = 2_000;
+
+#[derive(Debug)]
+struct InternEntry {
+    text: String,
+    refs: u32,
+}
 
 #[derive(Debug, Default)]
 pub struct StringInterner {
     to_id: HashMap<String, u32>,
-    to_str: Vec<String>,
+    slots: Vec<Option<InternEntry>>,
+    free_list: Vec<u32>,
 }
 
 impl StringInterner {
     pub fn intern(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.to_id.get(s) {
-            return id;
+            if let Some(entry) = self.slots.get_mut(id as usize).and_then(Option::as_mut) {
+                entry.refs = entry.refs.saturating_add(1);
+                return id;
+            }
         }
-        let id = self.to_str.len() as u32;
-        self.to_str.push(s.to_string());
+        let id = if let Some(reused) = self.free_list.pop() {
+            self.slots[reused as usize] = Some(InternEntry {
+                text: s.to_string(),
+                refs: 1,
+            });
+            reused
+        } else {
+            let new_id = self.slots.len() as u32;
+            self.slots.push(Some(InternEntry {
+                text: s.to_string(),
+                refs: 1,
+            }));
+            new_id
+        };
         self.to_id.insert(s.to_string(), id);
         id
     }
 
+    pub fn release(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            let remove_key = if let Some(entry) = slot.as_mut() {
+                entry.refs = entry.refs.saturating_sub(1);
+                if entry.refs == 0 {
+                    Some(entry.text.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(key) = remove_key {
+                self.to_id.remove(&key);
+                *slot = None;
+                self.free_list.push(id);
+            }
+        }
+    }
+
     pub fn resolve(&self, id: u32) -> &str {
-        self.to_str
+        self.slots
             .get(id as usize)
-            .map(String::as_str)
+            .and_then(Option::as_ref)
+            .map(|e| e.text.as_str())
             .unwrap_or("")
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.to_id.len()
     }
 }
 
@@ -124,18 +173,26 @@ impl<'a> EventView for StoredEventRef<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BlockBound {
+    start_seq: u64,
+    end_seq: u64,
+    count: usize,
+    min_ts: i64,
+    max_ts: i64,
+}
+
 pub struct TelemetryStore {
     max_events: usize,
     events: VecDeque<CompactEvent>,
+    blocks: VecDeque<BlockBound>,
     next_seq_id: u64,
     interner: StringInterner,
-    trace_index: HashMap<String, Vec<u64>>,
-    services: BTreeSet<u32>,
-    regions: BTreeSet<u32>,
-    operations: BTreeSet<u32>,
+    trace_index: HashMap<String, VecDeque<u64>>,
+    services: BTreeSet<String>,
+    regions: BTreeSet<String>,
+    operations: BTreeSet<String>,
     attribute_keys: BTreeSet<String>,
-    max_timestamp_seen: i64,
-    has_out_of_order: bool,
 }
 
 impl TelemetryStore {
@@ -144,6 +201,7 @@ impl TelemetryStore {
         Self {
             max_events: cap,
             events: VecDeque::with_capacity(cap.min(65_536)),
+            blocks: VecDeque::new(),
             next_seq_id: 1,
             interner: StringInterner::default(),
             trace_index: HashMap::new(),
@@ -151,8 +209,6 @@ impl TelemetryStore {
             regions: BTreeSet::new(),
             operations: BTreeSet::new(),
             attribute_keys: BTreeSet::new(),
-            max_timestamp_seen: i64::MIN,
-            has_out_of_order: false,
         }
     }
 
@@ -172,6 +228,10 @@ impl TelemetryStore {
         self.trace_index.len()
     }
 
+    pub fn interner_active_len(&self) -> usize {
+        self.interner.active_len()
+    }
+
     pub fn append_batch(&mut self, batch: Vec<IngestEvent>) -> Vec<TelemetryEvent> {
         let now_ms = current_unix_ms();
         let mut rng = rand::thread_rng();
@@ -181,6 +241,10 @@ impl TelemetryStore {
             if self.events.len() >= self.max_events {
                 if let Some(evicted) = self.events.pop_front() {
                     self.prune_trace_index(&evicted.trace_id, evicted.seq_id);
+                    self.interner.release(evicted.service_id);
+                    self.interner.release(evicted.operation_id);
+                    self.interner.release(evicted.region_id);
+                    self.evict_from_front_block(evicted.seq_id);
                 }
             }
 
@@ -188,12 +252,6 @@ impl TelemetryStore {
             self.next_seq_id += 1;
 
             let timestamp_ms = item.timestamp_ms.unwrap_or(now_ms);
-            if timestamp_ms < self.max_timestamp_seen {
-                self.has_out_of_order = true;
-            } else {
-                self.max_timestamp_seen = timestamp_ms;
-            }
-
             let trace_id = item
                 .trace_id
                 .filter(|s| !s.is_empty())
@@ -213,13 +271,13 @@ impl TelemetryStore {
             let region_id = self.interner.intern(&item.region);
 
             if self.services.len() < MAX_TRACKED_SCHEMA_ITEMS {
-                self.services.insert(service_id);
+                self.services.insert(item.service.clone());
             }
             if self.regions.len() < MAX_TRACKED_SCHEMA_ITEMS {
-                self.regions.insert(region_id);
+                self.regions.insert(item.region.clone());
             }
             if self.operations.len() < MAX_TRACKED_SCHEMA_ITEMS {
-                self.operations.insert(operation_id);
+                self.operations.insert(item.operation.clone());
             }
             for key in item.attributes.keys() {
                 if self.attribute_keys.len() < MAX_TRACKED_SCHEMA_ITEMS {
@@ -230,7 +288,9 @@ impl TelemetryStore {
             self.trace_index
                 .entry(trace_id.clone())
                 .or_default()
-                .push(seq_id);
+                .push_back(seq_id);
+
+            self.push_to_back_block(seq_id, timestamp_ms);
 
             let compact = CompactEvent {
                 seq_id,
@@ -269,10 +329,49 @@ impl TelemetryStore {
         committed
     }
 
+    fn push_to_back_block(&mut self, seq_id: u64, ts: i64) {
+        if let Some(back) = self.blocks.back_mut() {
+            if back.count < BLOCK_SIZE {
+                back.end_seq = seq_id;
+                back.count += 1;
+                if ts < back.min_ts {
+                    back.min_ts = ts;
+                }
+                if ts > back.max_ts {
+                    back.max_ts = ts;
+                }
+                return;
+            }
+        }
+        self.blocks.push_back(BlockBound {
+            start_seq: seq_id,
+            end_seq: seq_id,
+            count: 1,
+            min_ts: ts,
+            max_ts: ts,
+        });
+    }
+
+    fn evict_from_front_block(&mut self, evicted_seq_id: u64) {
+        if let Some(front) = self.blocks.front_mut() {
+            if evicted_seq_id >= front.end_seq {
+                self.blocks.pop_front();
+            } else {
+                front.start_seq = evicted_seq_id.saturating_add(1);
+                front.count = front.count.saturating_sub(1);
+                if front.count == 0 {
+                    self.blocks.pop_front();
+                }
+            }
+        }
+    }
+
     fn prune_trace_index(&mut self, trace_id: &str, evicted_seq_id: u64) {
         if let Some(seq_ids) = self.trace_index.get_mut(trace_id) {
-            if let Some(pos) = seq_ids.iter().position(|&id| id == evicted_seq_id) {
-                seq_ids.swap_remove(pos);
+            if seq_ids.front() == Some(&evicted_seq_id) {
+                seq_ids.pop_front();
+            } else if let Some(pos) = seq_ids.iter().position(|&id| id == evicted_seq_id) {
+                seq_ids.remove(pos);
             }
             if seq_ids.is_empty() {
                 self.trace_index.remove(trace_id);
@@ -289,8 +388,8 @@ impl TelemetryStore {
         };
         let base_seq = front.seq_id;
 
-        let mut out = Vec::with_capacity(seq_ids.len());
-        for &seq in seq_ids {
+        let mut out = Vec::with_capacity(seq_ids.len().min(MAX_TRACE_SPANS));
+        for &seq in seq_ids.iter().take(MAX_TRACE_SPANS) {
             if seq >= base_seq {
                 let idx = (seq - base_seq) as usize;
                 if let Some(ev) = self.events.get(idx) {
@@ -309,57 +408,52 @@ impl TelemetryStore {
         out
     }
 
-    pub fn iter_window_rev(
-        &self,
-        from_ms: i64,
-        to_ms: i64,
-    ) -> impl Iterator<Item = StoredEventRef<'_>> {
-        let interner = &self.interner;
-        let can_early_stop = !self.has_out_of_order;
+    /// Visits matching events in `[from_ms, to_ms]` newest-first, using per-block
+    /// `[min_ts, max_ts]` pruning to skip non-overlapping 1024-event chunks in O(1)
+    /// while safely inspecting blocks containing out-of-order timestamps.
+    pub fn visit_window_rev<F>(&self, from_ms: i64, to_ms: i64, mut visitor: F)
+    where
+        F: FnMut(StoredEventRef<'_>),
+    {
+        let Some(front) = self.events.front() else {
+            return;
+        };
+        let base_seq = front.seq_id;
+        let len = self.events.len();
 
-        self.events
-            .iter()
-            .rev()
-            .take_while(move |ev| !can_early_stop || ev.timestamp_ms >= from_ms)
-            .filter(move |ev| ev.timestamp_ms >= from_ms && ev.timestamp_ms <= to_ms)
-            .map(move |ev| StoredEventRef {
-                event: ev,
-                interner,
-            })
+        for block in self.blocks.iter().rev() {
+            if block.max_ts < from_ms || block.min_ts > to_ms {
+                continue;
+            }
+            let start_idx = block.start_seq.saturating_sub(base_seq) as usize;
+            let end_idx = (block.end_seq.saturating_sub(base_seq) as usize).min(len - 1);
+            if start_idx > end_idx || start_idx >= len {
+                continue;
+            }
+            for idx in (start_idx..=end_idx).rev() {
+                if let Some(ev) = self.events.get(idx) {
+                    if ev.timestamp_ms >= from_ms && ev.timestamp_ms <= to_ms {
+                        visitor(StoredEventRef {
+                            event: ev,
+                            interner: &self.interner,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn schema(&self) -> SchemaResponse {
-        let mut services: Vec<String> = self
-            .services
-            .iter()
-            .map(|&id| self.interner.resolve(id).to_string())
-            .collect();
-        services.sort();
-
-        let mut regions: Vec<String> = self
-            .regions
-            .iter()
-            .map(|&id| self.interner.resolve(id).to_string())
-            .collect();
-        regions.sort();
-
-        let mut operations: Vec<String> = self
-            .operations
-            .iter()
-            .map(|&id| self.interner.resolve(id).to_string())
-            .collect();
-        operations.sort();
-
         SchemaResponse {
-            services,
-            regions,
+            services: self.services.iter().cloned().collect(),
+            regions: self.regions.iter().cloned().collect(),
             levels: vec![
                 "DEBUG".into(),
                 "INFO".into(),
                 "WARN".into(),
                 "ERROR".into(),
             ],
-            operations,
+            operations: self.operations.iter().cloned().collect(),
             attribute_keys: self.attribute_keys.iter().cloned().collect(),
         }
     }

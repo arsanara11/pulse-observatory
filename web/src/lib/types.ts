@@ -47,6 +47,7 @@ export interface QueryResponse {
   total_matched: number;
   scanned_events: number;
   execution_time_us: number;
+  server_time_ms: number;
   histogram: HistogramBucket[];
   aggregation: AggregationTable | null;
 }
@@ -89,6 +90,7 @@ export interface ChaosState {
 export interface HealthResponse {
   status: string;
   uptime_secs: number;
+  server_time_ms: number;
   stored_events: number;
   max_events: number;
   ingest_rate_eps: number;

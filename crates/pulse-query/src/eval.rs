@@ -219,6 +219,8 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     haystack.to_ascii_lowercase().contains(needle_lower)
 }
 
+const MAX_AGG_GROUPS: usize = 1_000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggregationTable {
     pub columns: Vec<String>,
@@ -228,35 +230,50 @@ pub struct AggregationTable {
 struct GroupAcc {
     count: u64,
     error_count: u64,
-    field_values: Vec<Vec<f64>>, // parallel to pipeline.aggregations
+    field_values: std::collections::HashMap<String, Vec<f64>>,
 }
 
 pub struct Aggregator {
     pipeline: Pipeline,
     groups: BTreeMap<Vec<String>, GroupAcc>,
+    unique_fields: Vec<String>,
 }
 
 impl Aggregator {
     pub fn new(pipeline: &Pipeline) -> Self {
+        let mut unique_fields: Vec<String> = Vec::new();
+        for call in &pipeline.aggregations {
+            if let Some(f) = &call.field {
+                if !unique_fields.contains(f) {
+                    unique_fields.push(f.clone());
+                }
+            }
+        }
         Self {
             pipeline: pipeline.clone(),
             groups: BTreeMap::new(),
+            unique_fields,
         }
     }
 
     pub fn push(&mut self, ev: &impl EventView) {
-        let key: Vec<String> = self
+        let raw_key: Vec<String> = self
             .pipeline
             .group_by
             .iter()
             .map(|f| resolve_group_value(ev, f))
             .collect();
 
-        let agg_count = self.pipeline.aggregations.len();
+        let key = if self.groups.contains_key(&raw_key) || self.groups.len() < MAX_AGG_GROUPS {
+            raw_key
+        } else {
+            vec!["(other)".to_string(); self.pipeline.group_by.len()]
+        };
+
         let entry = self.groups.entry(key).or_insert_with(|| GroupAcc {
             count: 0,
             error_count: 0,
-            field_values: (0..agg_count).map(|_| Vec::new()).collect(),
+            field_values: std::collections::HashMap::new(),
         });
 
         entry.count += 1;
@@ -264,12 +281,10 @@ impl Aggregator {
             entry.error_count += 1;
         }
 
-        for (idx, call) in self.pipeline.aggregations.iter().enumerate() {
-            if let Some(field) = &call.field {
-                if let Some(val) = resolve_numeric_value(ev, field) {
-                    if val.is_finite() {
-                        entry.field_values[idx].push(val);
-                    }
+        for field in &self.unique_fields {
+            if let Some(val) = resolve_numeric_value(ev, field) {
+                if val.is_finite() {
+                    entry.field_values.entry(field.clone()).or_default().push(val);
                 }
             }
         }
@@ -283,11 +298,21 @@ impl Aggregator {
 
         let mut rows = Vec::with_capacity(self.groups.len());
         for (group_keys, mut acc) in self.groups {
+            for vals in acc.field_values.values_mut() {
+                vals.sort_by(|a, b| a.total_cmp(b));
+            }
+
             let mut row: Vec<JsonValue> =
                 group_keys.into_iter().map(JsonValue::String).collect();
 
-            for (idx, call) in self.pipeline.aggregations.iter().enumerate() {
-                let val = compute_agg_value(call, acc.count, acc.error_count, &mut acc.field_values[idx]);
+            for call in &self.pipeline.aggregations {
+                let vals = call
+                    .field
+                    .as_ref()
+                    .and_then(|f| acc.field_values.get(f))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let val = compute_agg_value_sorted(call, acc.count, acc.error_count, vals);
                 row.push(JsonValue::from(val));
             }
             rows.push(row);
@@ -323,7 +348,7 @@ fn resolve_numeric_value(ev: &impl EventView, field: &str) -> Option<f64> {
     }
 }
 
-fn compute_agg_value(call: &AggCall, count: u64, error_count: u64, values: &mut [f64]) -> f64 {
+fn compute_agg_value_sorted(call: &AggCall, count: u64, error_count: u64, sorted: &[f64]) -> f64 {
     match call.func {
         AggFunc::Count => count as f64,
         AggFunc::ErrorRate => {
@@ -334,29 +359,28 @@ fn compute_agg_value(call: &AggCall, count: u64, error_count: u64, values: &mut 
             }
         }
         AggFunc::Avg => {
-            if values.is_empty() {
+            if sorted.is_empty() {
                 0.0
             } else {
-                let sum: f64 = values.iter().sum();
-                ((sum / values.len() as f64) * 100.0).round() / 100.0
+                let sum: f64 = sorted.iter().sum();
+                ((sum / sorted.len() as f64) * 100.0).round() / 100.0
             }
         }
-        AggFunc::Min => values
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .min(if values.is_empty() { 0.0 } else { f64::INFINITY }),
-        AggFunc::Max => {
-            if values.is_empty() {
-                0.0
-            } else {
-                values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            }
-        }
-        AggFunc::P50 => nearest_rank_percentile(values, 50.0),
-        AggFunc::P95 => nearest_rank_percentile(values, 95.0),
-        AggFunc::P99 => nearest_rank_percentile(values, 99.0),
+        AggFunc::Min => sorted.first().copied().unwrap_or(0.0),
+        AggFunc::Max => sorted.last().copied().unwrap_or(0.0),
+        AggFunc::P50 => nearest_rank_sorted(sorted, 50.0),
+        AggFunc::P95 => nearest_rank_sorted(sorted, 95.0),
+        AggFunc::P99 => nearest_rank_sorted(sorted, 99.0),
     }
+}
+
+fn nearest_rank_sorted(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    ((sorted[idx] * 100.0).round()) / 100.0
 }
 
 pub fn nearest_rank_percentile(values: &mut [f64], pct: f64) -> f64 {
@@ -364,7 +388,5 @@ pub fn nearest_rank_percentile(values: &mut [f64], pct: f64) -> f64 {
         return 0.0;
     }
     values.sort_by(|a, b| a.total_cmp(b));
-    let rank = ((pct / 100.0) * values.len() as f64).ceil() as usize;
-    let idx = rank.saturating_sub(1).min(values.len() - 1);
-    ((values[idx] * 100.0).round()) / 100.0
+    nearest_rank_sorted(values, pct)
 }
