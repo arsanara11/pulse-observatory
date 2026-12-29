@@ -3,6 +3,7 @@
 pub mod ingest;
 pub mod model;
 pub mod query_runner;
+pub mod routes;
 pub mod simulator;
 pub mod store;
 
