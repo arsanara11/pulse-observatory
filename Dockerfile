@@ -23,10 +23,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 FROM rust-base AS wasm-builder
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install wasm-pack --locked --version 0.13.1
+    && ARCH=$(uname -m) \
+    && curl -fsSL "https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-${ARCH}-unknown-linux-musl.tar.gz" \
+       | tar -xz -C /usr/local/bin --strip-components=1 "wasm-pack-v0.13.1-${ARCH}-unknown-linux-musl/wasm-pack"
 COPY Cargo.toml ./
-COPY crates/pulse-query ./crates/pulse-query
-RUN wasm-pack build crates/pulse-query \
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    wasm-pack build crates/pulse-query \
     --target web \
     --out-dir /app/wasm-out \
     -- --features wasm
